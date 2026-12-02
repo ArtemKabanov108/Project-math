@@ -1,0 +1,97 @@
+name: Deploy to Azure
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE_PREFIX: ghcr.io/artemkabanov108/project-math
+  DEPLOY_DIR: /opt/project-math
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - service: frontend
+            context: ./client/crypto-g
+            dockerfile: ./client/crypto-g/docker/cli/Dockerfile
+          - service: server
+            context: ./server/crypto-graph-serv
+            dockerfile: ./server/crypto-graph-serv/docker/serv/Dockerfile
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:latest
+            ${{ env.IMAGE_PREFIX }}-${{ matrix.service }}:${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service }}
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: http://crypto-graph-app.austriaeast.cloudapp.azure.com
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          echo "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          echo "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+
+      - name: Upload compose file
+        run: |
+          scp -i ~/.ssh/deploy_key docker-compose.prod.yml \
+            "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:${DEPLOY_DIR}/docker-compose.yml"
+
+      # GITHUB_TOKEN is only valid while this job runs, so the VM logs in to
+      # GHCR for the pull and logs out right after.
+      - name: Pull images and restart
+        run: |
+          ssh -i ~/.ssh/deploy_key "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" \
+            "set -e
+             cd ${DEPLOY_DIR}
+             echo '${{ secrets.GITHUB_TOKEN }}' | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+             export IMAGE_TAG=${{ github.sha }}
+             docker compose pull
+             docker compose up -d --remove-orphans
+             docker logout ghcr.io
+             docker image prune -f"
+
+      - name: Smoke test
+        run: |
+          for attempt in $(seq 1 30); do
+            statusCode=$(curl -s -o /dev/null -w '%{http_code}' -X POST http://${{ secrets.DEPLOY_HOST }}/api/auth/jwtAccess || true)
+            if [ "$statusCode" = "401" ]; then echo "API reachable through nginx"; exit 0; fi
+            echo "attempt $attempt: got $statusCode, waiting"
+            sleep 10
+          done
+          echo "API did not come up"; exit 1
