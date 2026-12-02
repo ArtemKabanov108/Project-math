@@ -78,7 +78,7 @@ class AuthStore {
 
     startGoogleLogin(rememberMe) {
         setAuthRememberChoice(rememberMe)
-        const url = new URL(GOOGLE_LOGIN_ROUTE, SERVER_DEV_URL)
+        const url = new URL(GOOGLE_LOGIN_ROUTE, new URL(SERVER_DEV_URL, window.location.origin))
         url.searchParams.set('rememberMe', rememberMe ? '1' : '0')
         window.location.assign(url.toString())
     }
